@@ -1,0 +1,261 @@
+---
+- name: Install and configure SonarQube 2025.1 (LTA) on Ubuntu EC2
+  hosts: all
+  become: yes
+
+  vars:
+    sonar_version: "2025.1.0.102418"
+    sonar_zip_url: "https://binaries.sonarsource.com/Distribution/sonarqube/sonarqube-{{ sonar_version }}.zip"
+    sonar_install_dir: "/opt/sonarqube"
+    sonar_user: "sonarqube"
+    sonar_group: "sonarqube"
+
+    pg_version: "14"
+    pg_db: "sonarqube"
+    pg_user: "sonaruser"
+    pg_password: "opiatoha89&AB"
+
+    enable_https: true
+    domain_name: "sonarqube.pachie.biz"
+    letsencrypt_email: "admin@pachie.biz"
+
+  handlers:
+    - name: Restart SonarQube
+      systemd:
+        name: sonarqube
+        state: restarted
+        daemon_reload: yes
+
+    - name: Reload Nginx
+      systemd:
+        name: nginx
+        state: reloaded
+
+  tasks:
+
+    - name: Update APT cache
+      apt:
+        update_cache: yes
+
+    - name: Install base system dependencies (Java 17 for SonarQube 2025.1)
+      apt:
+        name:
+          - unzip
+          - wget
+          - gnupg
+          - ca-certificates
+          - lsb-release
+          - openjdk-17-jdk
+          - python3-psycopg2
+          - python3-pip
+          - nginx
+        state: present
+
+    - name: Set kernel and file limits for SonarQube
+      sysctl:
+        name: "{{ item.name }}"
+        value: "{{ item.value }}"
+        sysctl_set: yes
+        state: present
+        reload: yes
+      loop:
+        - { name: "vm.max_map_count", value: "524288" }
+        - { name: "fs.file-max",     value: "131072" }
+
+    - name: Create SonarQube user
+      user:
+        name: "{{ sonar_user }}"
+        system: yes
+        shell: /usr/sbin/nologin
+        create_home: no
+
+    - name: Configure limits for SonarQube
+      copy:
+        dest: /etc/security/limits.d/99-sonarqube.conf
+        content: |
+          {{ sonar_user }}   -   nofile   131072
+          {{ sonar_user }}   -   nproc    8192
+
+    # PostgreSQL
+    - name: Install PostgreSQL packages
+      apt:
+        name:
+          - postgresql
+          - postgresql-contrib
+        state: present
+
+    - name: Ensure PostgreSQL is running
+      systemd:
+        name: postgresql
+        state: started
+        enabled: yes
+
+    - name: Ensure PostgreSQL tmp directory is safe
+      file:
+        path: /var/lib/postgresql/.ansible/tmp
+        state: directory
+        mode: '0755'
+        owner: postgres
+        group: postgres
+
+    - name: Create SonarQube DB user if missing
+      become_user: postgres
+      vars:
+        ansible_python_interpreter: /usr/bin/python3
+      command: >
+        psql -v ON_ERROR_STOP=1 -c
+        "DO $$
+         BEGIN
+           IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname='{{ pg_user }}') THEN
+             CREATE ROLE {{ pg_user }} LOGIN ENCRYPTED PASSWORD '{{ pg_password }}';
+           END IF;
+         END $$;"
+
+    - name: Create SonarQube database if missing
+      become_user: postgres
+      vars:
+        ansible_python_interpreter: /usr/bin/python3
+      shell: >
+        psql -v ON_ERROR_STOP=1 -tc "SELECT 1 FROM pg_database WHERE datname='{{ pg_db }}'"
+        | grep -q 1 || psql -v ON_ERROR_STOP=1 -c "CREATE DATABASE {{ pg_db }} OWNER {{ pg_user }};"
+
+    # SonarQube 2025.1 Installation
+    - name: Download SonarQube 2025.1 LTA archive
+      get_url:
+        url: "{{ sonar_zip_url }}"
+        dest: "/opt/sonarqube-{{ sonar_version }}.zip"
+        mode: '0644'
+
+    - name: Extract SonarQube 2025.1
+      unarchive:
+        src: "/opt/sonarqube-{{ sonar_version }}.zip"
+        dest: /opt/
+        remote_src: yes
+        creates: "/opt/sonarqube-{{ sonar_version }}"
+
+    - name: Symlink to /opt/sonarqube
+      file:
+        src: "/opt/sonarqube-{{ sonar_version }}"
+        dest: "{{ sonar_install_dir }}"
+        state: link
+        force: yes
+
+    - name: Set ownership for SonarQube directory
+      file:
+        path: "/opt/sonarqube-{{ sonar_version }}"
+        owner: "{{ sonar_user }}"
+        group: "{{ sonar_group }}"
+        recurse: yes
+
+    - name: Configure SonarQube database connection
+      lineinfile:
+        path: "{{ sonar_install_dir }}/conf/sonar.properties"
+        regexp: "{{ item.regexp }}"
+        line: "{{ item.line }}"
+        state: present
+      loop:
+        - { regexp: '^#?sonar.jdbc.username=', line: "sonar.jdbc.username={{ pg_user }}" }
+        - { regexp: '^#?sonar.jdbc.password=', line: "sonar.jdbc.password={{ pg_password }}" }
+        - { regexp: '^#?sonar.jdbc.url=',      line: "sonar.jdbc.url=jdbc:postgresql://localhost:5432/{{ pg_db }}" }
+        - { regexp: '^#?sonar.web.javaAdditionalOpts=', line: "sonar.web.javaAdditionalOpts=-server" }
+        - { regexp: '^#?sonar.web.host=',      line: "sonar.web.host=127.0.0.1" }
+
+    - name: Create systemd service for SonarQube 2025.1
+      copy:
+        dest: /etc/systemd/system/sonarqube.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=SonarQube service
+          After=network.target syslog.target
+
+          [Service]
+          Type=forking
+          User={{ sonar_user }}
+          Group={{ sonar_group }}
+          PermissionsStartOnly=true
+          ExecStart={{ sonar_install_dir }}/bin/linux-x86-64/sonar.sh start
+          ExecStop={{ sonar_install_dir }}/bin/linux-x86-64/sonar.sh stop
+          Restart=always
+          LimitNOFILE=131072
+          LimitNPROC=8192
+          TimeoutStartSec=10
+          SuccessExitStatus=143
+
+          [Install]
+          WantedBy=multi-user.target
+      notify: Restart SonarQube
+
+    - name: Enable and start SonarQube
+      systemd:
+        name: sonarqube
+        state: started
+        enabled: yes
+
+    # Nginx + SSL
+    - name: Configure Nginx proxy (HTTP when SSL disabled)
+      when: not enable_https
+      copy:
+        dest: /etc/nginx/conf.d/sonarqube.conf
+        mode: '0644'
+        content: |
+          server {
+              listen 80 default_server;
+              server_name _;
+              location / {
+                  proxy_pass http://127.0.0.1:9000;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+          }
+      notify: Reload Nginx
+
+    - name: Install snapd (for Certbot)
+      when: enable_https
+      apt:
+        name: snapd
+        state: present
+
+    - name: Ensure certbot installed and linked
+      when: enable_https
+      shell: |
+        set -e
+        snap install core || true
+        snap refresh core || true
+        snap install --classic certbot || true
+        ln -sf /snap/bin/certbot /usr/bin/certbot
+
+    - name: Configure temporary HTTP server block for domain (ensure Nginx ready)
+      when: enable_https
+      copy:
+        dest: /etc/nginx/conf.d/sonarqube.conf
+        mode: '0644'
+        content: |
+          server {
+              listen 80;
+              server_name {{ domain_name }};
+              location / {
+                  proxy_pass http://127.0.0.1:9000;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+              }
+          }
+      notify: Reload Nginx
+
+    - name: Obtain/renew SSL certificate via Certbot
+      when: enable_https
+      command: >
+        certbot --nginx -n --agree-tos
+        -m {{ letsencrypt_email }}
+        -d {{ domain_name }}
+      notify: Reload Nginx
+
+    - name: Ensure Nginx is running
+      systemd:
+        name: nginx
+        state: started
+        enabled: yes
